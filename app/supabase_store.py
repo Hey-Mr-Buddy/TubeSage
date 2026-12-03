@@ -83,3 +83,76 @@ def save_cloud_eval(run_id: str, thread_id: str, video_id: str, question: str, t
 def load_cloud_evaluations(thread_id: str, limit: int = 50):
     return _request("GET", "evaluation_runs", params={"select": "trace,created_at", "thread_id": f"eq.{thread_id}",
         "order": "created_at.desc", "limit": str(limit)}) or []
+
+
+def get_thread_video_id(thread_id: str):
+    rows = _request("GET", "chat_threads", params={"select": "video_id", "id": f"eq.{thread_id}", "limit": "1"})
+    return rows[0].get("video_id") if rows else None
+
+
+def count_threads_today(user_id: str) -> int:
+    """Conversations created since UTC midnight (daily new-session quota)."""
+    import datetime
+    today = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = _request("GET", "chat_threads", params={
+        "select": "id", "user_id": f"eq.{user_id}",
+        "created_at": f"gte.{today.isoformat()}", "limit": "1000"})
+    return len(rows or [])
+
+
+def count_user_messages_today(thread_id: str) -> int:
+    """User messages in a conversation since UTC midnight (daily message quota)."""
+    import datetime
+    today = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = _request("GET", "chat_messages", params={
+        "select": "id", "thread_id": f"eq.{thread_id}", "role": "eq.user",
+        "created_at": f"gte.{today.isoformat()}", "limit": "1000"})
+    return len(rows or [])
+
+
+def get_monthly_cost(user_id: str) -> float:
+    """Estimated API spend for the current billing period.
+
+    The increment_monthly_cost RPC resets the counter automatically when
+    billing_period_start is older than 30 days; this read also self-heals
+    rows that have never been incremented since the reset boundary.
+    """
+    import datetime
+    rows = _request("GET", "subscriptions", params={
+        "select": "monthly_cost_usd,billing_period_start", "user_id": f"eq.{user_id}", "limit": "1"})
+    if not rows:
+        return 0.0
+    row = rows[0]
+    start = row.get("billing_period_start")
+    if start:
+        try:
+            start_dt = datetime.datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=datetime.timezone.utc)
+            if start_dt < datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30):
+                return 0.0
+        except ValueError:
+            pass
+    return float(row.get("monthly_cost_usd") or 0.0)
+
+
+def add_monthly_cost(user_id: str, cost_usd: float) -> float:
+    """Atomically add estimated cost; RPC resets the period after 30 days."""
+    result = _request("POST", "rpc/increment_monthly_cost", json={
+        "p_user_id": user_id, "p_cost_usd": cost_usd})
+    return float(result) if isinstance(result, (int, float)) else 0.0
+
+
+def should_force_fast_model(user_id: str, tier: str) -> bool:
+    """Margin guardrail: Pro users at the cost threshold get the fast model.
+
+    Yearly passes use a lower monthly cost cap to preserve margin at the
+    discounted rate; the 30-day rolling cost reset is unchanged.
+    """
+    from app.plans import cost_cap_for_interval
+    if tier != "pro":
+        return False
+    rows = _request("GET", "subscriptions", params={
+        "select": "billing_interval", "user_id": f"eq.{user_id}", "limit": "1"})
+    interval = rows[0].get("billing_interval") if rows else "monthly"
+    return get_monthly_cost(user_id) >= cost_cap_for_interval(interval or "monthly")

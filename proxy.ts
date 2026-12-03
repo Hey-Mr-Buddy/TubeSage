@@ -1,10 +1,13 @@
 import { clerkMiddleware } from '@clerk/nextjs/server';
 import { NextResponse } from 'next/server';
 
-const publicPaths = new Set(['/', '/sign-in', '/sign-up']);
+const publicPaths = new Set(['/', '/sign-in', '/sign-up', '/docs']);
 
 function isPublicPath(pathname: string) {
-  return publicPaths.has(pathname) || pathname.startsWith('/sign-in/') || pathname.startsWith('/sign-up/');
+  return publicPaths.has(pathname)
+    || pathname.startsWith('/sign-in/')
+    || pathname.startsWith('/sign-up/')
+    || pathname.startsWith('/legal/');
 }
 
 export default clerkMiddleware(async (auth, request) => {

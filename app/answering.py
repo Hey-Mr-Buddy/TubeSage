@@ -5,8 +5,6 @@ import time
 import uuid
 from typing import AsyncGenerator, Dict, List, Optional, Tuple
 
-import anthropic
-
 from app.cache import global_semantic_cache
 from app.config import get_settings
 from app.retrieval import DenseRetriever, HybridRetrievalEngine
@@ -30,8 +28,8 @@ class ProviderUnavailable(RuntimeError):
     def __init__(self, operation: str, primary_error: Exception | None):
         self.operation = operation
         self.primary_error = primary_error
-        primary = type(primary_error).__name__ if primary_error else "Anthropic API key is not configured"
-        super().__init__(f"{operation}: Anthropic {primary}")
+        primary = type(primary_error).__name__ if primary_error else "Gemini API key is not configured"
+        super().__init__(f"{operation}: Gemini {primary}")
 
 
 SYSTEM_PROMPT_TEMPLATE = """You are TubeSage, an enterprise-grade AI Video Retrieval Assistant.
@@ -116,6 +114,22 @@ class AnsweringService:
         )
         self.dense_retriever = DenseRetriever()
 
+    def _resolve_model(self, model_override: Optional[str]) -> str:
+        return model_override or self.settings.gemini_model
+
+    def _record_cost(self, user_id: Optional[str], model: str, input_tokens: int, output_tokens: int) -> None:
+        """Best-effort monthly cost telemetry; never blocks the answer path."""
+        if not user_id or not self.settings.cloud_mode:
+            return
+        try:
+            from app.plans import estimate_cost_usd
+            from app.supabase_store import add_monthly_cost
+            cost = estimate_cost_usd(model, input_tokens, output_tokens)
+            if cost > 0:
+                add_monthly_cost(user_id, cost)
+        except Exception:
+            logger.debug("Cost telemetry write failed", exc_info=True)
+
     def generate_answer_sync(
         self,
         question: str,
@@ -123,6 +137,8 @@ class AnsweringService:
         chunks: List[ChunkPayload],
         history: List[dict],
         thread_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        model_override: Optional[str] = None,
     ) -> Dict:
         """Complete synchronous / non-streaming pipeline with latency instrumentation."""
         latencies = LatencyBreakdown()
@@ -236,8 +252,12 @@ class AnsweringService:
         )
 
         t_gen_start = time.perf_counter()
-        answer_text, provider, model = self._call_llm(system_instruction, history, question)
+        answer_text, provider, model = self._call_llm(system_instruction, history, question, model=self._resolve_model(model_override))
         latencies.llm_total_ms = round((time.perf_counter() - t_gen_start) * 1000, 2)
+
+        input_tokens = int(len(system_instruction.split()) * 1.33)
+        output_tokens = int(len(answer_text.split()) * 1.33)
+        self._record_cost(user_id, model, input_tokens, output_tokens)
 
         citations = build_citations_from_answer(answer_text, selected_chunks, video_id)
         final_answer = StructuredAnswer(
@@ -291,8 +311,8 @@ class AnsweringService:
                 "generation": {
                     "provider": provider,
                     "model": model,
-                    "input_tokens": len(system_instruction.split()),
-                    "output_tokens": len(answer_text.split()),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
                 },
                 "llm_evaluation": {
                     "status": "complete",
@@ -313,6 +333,8 @@ class AnsweringService:
         chunks: List[ChunkPayload],
         history: List[dict],
         thread_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        model_override: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Streaming Generation via Server-Sent Events (SSE).
@@ -372,28 +394,36 @@ class AnsweringService:
         ttft_recorded = False
         t_gen_start = time.perf_counter()
 
+        resolved_model = self._resolve_model(model_override)
+        stream_input_tokens = int(len(system_instruction.split()) * 1.33)
         try:
-            if self.settings.anthropic_api_key:
-                client = anthropic.Anthropic(api_key=self.settings.anthropic_api_key)
-                response = client.messages.create(
-                    model=self.settings.anthropic_model,
-                    max_tokens=800,
-                    system=system_instruction,
-                    messages=[{"role": m["role"], "content": m["content"]} for m in history if m.get("role") in ("user", "assistant")] + [{"role": "user", "content": question}],
-                    stream=True,
+            if self.settings.gemini_api_key:
+                from google import genai
+                from google.genai import types
+                client = genai.Client(api_key=self.settings.gemini_api_key)
+                contents = [
+                    {"role": "model" if m.get("role") == "assistant" else "user", "parts": [{"text": m["content"]}]}
+                    for m in history if m.get("role") in ("user", "assistant")
+                ] + [{"role": "user", "parts": [{"text": question}]}]
+                response = client.models.generate_content_stream(
+                    model=resolved_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        max_output_tokens=800,
+                    ),
                 )
                 for chunk in response:
-                    if chunk.type == "content_block_delta":
-                        token = chunk.delta.text or ""
-                        if token:
-                            if not ttft_recorded:
-                                latencies.llm_ttft_ms = round((time.perf_counter() - t_gen_start) * 1000, 2)
-                                ttft_recorded = True
-                            full_text.append(token)
-                            yield f"event: token\ndata: {json.dumps({'token': token})}\n\n"
+                    token = chunk.text or ""
+                    if token:
+                        if not ttft_recorded:
+                            latencies.llm_ttft_ms = round((time.perf_counter() - t_gen_start) * 1000, 2)
+                            ttft_recorded = True
+                        full_text.append(token)
+                        yield f"event: token\ndata: {json.dumps({'token': token})}\n\n"
             else:
                 # Fallback to sync call if streaming API unavailable
-                ans_text, _, _ = self._call_llm(system_instruction, history, question)
+                ans_text, _, _ = self._call_llm(system_instruction, history, question, model=resolved_model)
                 yield f"event: token\ndata: {json.dumps({'token': ans_text})}\n\n"
                 full_text.append(ans_text)
         except Exception as exc:
@@ -401,6 +431,8 @@ class AnsweringService:
             return
 
         total_answer = "".join(full_text)
+        stream_output_tokens = int(len(total_answer.split()) * 1.33)
+        await asyncio.to_thread(self._record_cost, user_id, resolved_model, stream_input_tokens, stream_output_tokens)
         final_citations = build_citations_from_answer(total_answer, selected_chunks, video_id)
         final_answer_obj = StructuredAnswer(
             answer=total_answer,
@@ -414,20 +446,28 @@ class AnsweringService:
         latencies.total_pipeline_ms = round((time.perf_counter() - start_time) * 1000, 2)
         yield f"event: done\ndata: {json.dumps({'latency': latencies.model_dump(), 'confidence': confidence})}\n\n"
 
-    def _call_llm(self, system: str, history: List[dict], question: str) -> Tuple[str, str, str]:
-        """Use Anthropic for LLM calls."""
-        if self.settings.anthropic_api_key:
-            client = anthropic.Anthropic(api_key=self.settings.anthropic_api_key)
-            resp = client.messages.create(
-                model=self.settings.anthropic_model,
-                max_tokens=800,
-                system=system,
-                messages=[{"role": m["role"], "content": m["content"]} for m in history if m.get("role") in ("user", "assistant")] + [{"role": "user", "content": question}],
+    def _call_llm(self, system: str, history: List[dict], question: str, model: Optional[str] = None) -> Tuple[str, str, str]:
+        """Use Gemini for LLM calls."""
+        if self.settings.gemini_api_key:
+            from google import genai
+            from google.genai import types
+            resolved = model or self.settings.gemini_model
+            client = genai.Client(api_key=self.settings.gemini_api_key)
+            contents = [
+                {"role": "model" if m.get("role") == "assistant" else "user", "parts": [{"text": m["content"]}]}
+                for m in history if m.get("role") in ("user", "assistant")
+            ] + [{"role": "user", "parts": [{"text": question}]}]
+            resp = client.models.generate_content(
+                model=resolved,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system,
+                    max_output_tokens=800,
+                ),
             )
-            text = "\n".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-            return text, "Anthropic", self.settings.anthropic_model
+            return resp.text or "", "Google Gemini", resolved
 
-        raise ModelNotConfigured("Anthropic API key is not configured.")
+        raise ModelNotConfigured("Gemini API key is not configured.")
 
 
 global_answering_service = AnsweringService()

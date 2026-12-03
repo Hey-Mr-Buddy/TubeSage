@@ -10,8 +10,7 @@ from app.config import get_settings
 from app.schemas import ChunkPayload
 
 logger = logging.getLogger("tubesage.retrieval")
-ANTHROPIC_EMBEDDING_MODEL = "claude-sonnet-5-5"
-ANTHROPIC_HTTP_TIMEOUT_MS = 12_000
+GEMINI_HTTP_TIMEOUT_S = 12.0
 
 TOKEN_RE = re.compile(r"[\w']+", re.UNICODE)
 # Minimal grammar-only stopwords so semantic words like 'about', 'video', 'explain', 'tell', 'summarize' are NOT stripped
@@ -113,47 +112,48 @@ class DenseRetriever:
     """
     Dense Semantic Search.
 
-    Uses normalized Anthropic text embeddings with cosine similarity. If Anthropic is
+    Uses normalized Gemini text embeddings with cosine similarity. If Gemini is
     unavailable or unconfigured, a stable local hash projection keeps the store usable.
     """
 
     def __init__(self):
         self.settings = get_settings()
 
-    def _anthropic_client(self):
-        import anthropic
-        return anthropic.Anthropic(api_key=self.settings.anthropic_api_key, timeout=ANTHROPIC_HTTP_TIMEOUT_MS / 1000)
+    def _gemini_client(self):
+        from google import genai
+        return genai.Client(api_key=self.settings.gemini_api_key)
 
     @property
     def expected_dimension(self) -> int:
-        return 1536 if self.settings.cloud_mode or self.settings.anthropic_api_key else 128
+        return 1536 if self.settings.cloud_mode or self.settings.gemini_api_key else 128
 
-    def _anthropic_embeddings(self, texts: List[str]) -> List[List[float]]:
-        client = self._anthropic_client()
-        response = client.messages.create(
-            model=self.settings.anthropic_embedding_model,
-            input=texts,
-            embedding_type="float",
+    def _gemini_embeddings(self, texts: List[str]) -> List[List[float]]:
+        from google.genai import types
+        client = self._gemini_client()
+        response = client.models.embed_content(
+            model=self.settings.gemini_embedding_model,
+            contents=texts,
+            config=types.EmbedContentConfig(output_dimensionality=1536),
         )
-        return [e.embedding for e in response.embeddings]
+        return [item.values for item in response.embeddings]
 
     def get_query_embedding(self, query: str) -> List[float]:
-        if self.settings.anthropic_api_key:
+        if self.settings.gemini_api_key:
             try:
-                return self._anthropic_embeddings([query])[0]
+                return self._gemini_embeddings([query])[0]
             except Exception:
-                logger.exception("Anthropic query embedding failed; using deterministic local fallback")
+                logger.exception("Gemini query embedding failed; using deterministic local fallback")
 
         return self._fallback_pseudo_embedding(query, 1536 if self.settings.cloud_mode else 128)
 
     def get_batch_embeddings(self, texts: List[str]) -> List[List[float]]:
         if not texts:
             return []
-        if self.settings.anthropic_api_key:
+        if self.settings.gemini_api_key:
             try:
-                return self._anthropic_embeddings(texts)
+                return self._gemini_embeddings(texts)
             except Exception:
-                logger.exception("Anthropic batch embeddings failed; using deterministic local fallback")
+                logger.exception("Gemini batch embeddings failed; using deterministic local fallback")
 
         return [self._fallback_pseudo_embedding(t, 1536 if self.settings.cloud_mode else 128) for t in texts]
 

@@ -1,9 +1,11 @@
 import { auth } from '@clerk/nextjs/server';
 import { NextRequest, NextResponse } from 'next/server';
-import { getOwnedThread, provisionCurrentUser, readSubscription } from '@/lib/account';
+import { getOwnedThread, provisionCurrentUser } from '@/lib/account';
 import { backendHeaders, backendOrigin } from '@/lib/backend-signature';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { parseYoutubeId } from '@/lib/youtube';
+import { buildLimitInfo, planForTier, type LimitInfo } from '@/config/plans';
+import { countMessagesToday, countSessionsToday } from '@/lib/usage';
 
 type Context = { params: Promise<{ path: string[] }> };
 type JsonRecord = Record<string, unknown>;
@@ -13,12 +15,17 @@ function isJsonRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function limitResponse(status: number, message: string, limit: LimitInfo) {
+  return NextResponse.json({ detail: message, limit }, { status });
+}
+
 async function proxy(request: NextRequest, context: Context) {
   const { userId } = await auth();
   if (!userId) return NextResponse.json({ detail: 'Sign in to continue.' }, { status: 401 });
   const account = await provisionCurrentUser(userId);
   const tier = account.tier;
   if (!['active', 'trialing'].includes(account.status)) return NextResponse.json({ detail: 'An active subscription is required.' }, { status: 403 });
+  const plan = planForTier(tier);
   const { path: segments } = await context.params;
   const path = `/${segments.join('/')}`;
   let threadId = request.cookies.get('ts_thread_continue')?.value === '1' ? request.cookies.get('ts_thread_id')?.value || '' : '';
@@ -39,14 +46,34 @@ async function proxy(request: NextRequest, context: Context) {
     const videoUrl = typeof parsed?.url === 'string' ? parsed.url : '';
     const videoId = parseYoutubeId(videoUrl);
     if (!videoId) return NextResponse.json({ detail: 'Enter a valid YouTube video URL.' }, { status: 400 });
+
+    // A different video on an existing thread always means a NEW conversation.
+    // Reusing the current thread for the same video is not a new session.
+    const willCreateSession = !thread || (Boolean(thread.video_id) && thread.video_id !== videoId);
+    if (willCreateSession && plan.sessionsPerDay !== null) {
+      const used = await countSessionsToday(userId);
+      if (used >= plan.sessionsPerDay) {
+        return limitResponse(
+          429,
+          `You've started ${used} conversations today. Your plan allows ${plan.sessionsPerDay} per day — resets at midnight UTC.`,
+          buildLimitInfo('sessions_per_day', used, plan.sessionsPerDay, tier === 'starter'),
+        );
+      }
+    }
+
     const check = await fetch(`${backendOrigin()}/api/videos/preflight`, { method: 'POST', headers: backendHeaders({ method: 'POST', path: '/api/videos/preflight', userId, tier, threadId, contentType: 'application/json' }), body: JSON.stringify({ url: videoUrl }), cache: 'no-store' });
     const info = await check.json().catch(() => ({}));
     if (!check.ok) return NextResponse.json(info, { status: check.status });
-    const subscription = await readSubscription(userId);
     const minutes = typeof info.duration_seconds === 'number' && Number.isFinite(info.duration_seconds) ? info.duration_seconds / 60 : Number.NaN;
-    const limit = tier === 'starter' ? (subscription.video_minutes_limit ?? 15) : tier === 'enterprise' ? subscription.video_minutes_limit : null;
+    const limit = plan.videoMinutesLimit;
     if (limit !== null && (!Number.isFinite(minutes) || minutes > limit)) {
-      return NextResponse.json({ detail: Number.isFinite(minutes) ? `This plan supports videos up to ${limit} minutes.` : 'Could not verify video duration. Try again later.' }, { status: 403 });
+      return limitResponse(
+        403,
+        Number.isFinite(minutes)
+          ? `This plan supports videos up to ${limit} minutes.`
+          : 'Could not verify video duration. Try again later.',
+        buildLimitInfo('video_duration', Number.isFinite(minutes) ? Math.floor(minutes) : 0, limit, tier === 'starter'),
+      );
     }
     // Loading a different video always starts a distinct thread and vector namespace.
     if (thread?.video_id && thread.video_id !== videoId) thread = null;
@@ -55,9 +82,24 @@ async function proxy(request: NextRequest, context: Context) {
       if (error || !data) return NextResponse.json({ detail: `Could not create conversation: ${error?.message || 'unknown error'}` }, { status: 500 });
       thread = data; threadId = data.id;
     } else {
-      const { data, error } = await supabaseAdmin().from('chat_threads').update({ video_id: videoId, title: info.title || thread.title, status: 'pending', updated_at: new Date().toISOString() }).eq('id', threadId).eq('user_id', userId).select().single();
+      // Video binding is immutable: only fill in a missing video_id, never swap it.
+      const update: Record<string, unknown> = { title: info.title || thread.title, status: 'pending', updated_at: new Date().toISOString() };
+      if (!thread.video_id) update.video_id = videoId;
+      const { data, error } = await supabaseAdmin().from('chat_threads').update(update).eq('id', threadId).eq('user_id', userId).select().single();
       if (error) return NextResponse.json({ detail: `Could not update conversation: ${error.message}` }, { status: 500 });
       thread = data;
+    }
+  }
+
+  if (path === '/sessions' && request.method === 'POST' && thread?.video_id) {
+    // Immutable video binding: a session can never be re-pointed at another video.
+    const sessionVideoId = parseYoutubeId(typeof parsed?.url === 'string' ? parsed.url : '');
+    if (sessionVideoId && sessionVideoId !== thread.video_id) {
+      return limitResponse(
+        403,
+        'This conversation is locked to its original video. Start a new conversation to explore a different video.',
+        buildLimitInfo('sessions_per_day', 0, plan.sessionsPerDay ?? 0, tier === 'starter'),
+      );
     }
   }
 
@@ -75,6 +117,18 @@ async function proxy(request: NextRequest, context: Context) {
     const owned = await getOwnedThread(userId, parsed.session_id);
     if (!owned) return NextResponse.json({ detail: 'Conversation not found.' }, { status: 404 });
     thread = owned; threadId = owned.id;
+  }
+
+  // Daily per-conversation message cap (UTC day window).
+  if (['/chat', '/chat/stream'].includes(path) && threadId && plan.messagesPerSessionPerDay !== null) {
+    const used = await countMessagesToday(threadId);
+    if (used >= plan.messagesPerSessionPerDay) {
+      return limitResponse(
+        429,
+        `You've sent ${used} messages in this conversation today. Your plan allows ${plan.messagesPerSessionPerDay} per day — resets at midnight UTC.`,
+        buildLimitInfo('messages_per_session_per_day', used, plan.messagesPerSessionPerDay, tier === 'starter'),
+      );
+    }
   }
 
   const headers = backendHeaders({ method: request.method, path: upstreamPath.split('?')[0], userId, tier, threadId, contentType: request.headers.get('content-type') });

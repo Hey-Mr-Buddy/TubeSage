@@ -19,6 +19,12 @@ from app.answering import (
     global_answering_service,
 )
 from app.config import get_settings
+from app.plans import plan_for_tier
+from app.supabase_store import (
+    count_user_messages_today,
+    get_thread_video_id,
+    should_force_fast_model,
+)
 from app.database import (
     activate_retrieval_store,
     create_session,
@@ -102,6 +108,60 @@ def enforce_rate_limit(request: Request) -> None:
     events.append(now)
 
 
+def _limit_detail(limit_type: str, used: int, maximum: int, message: str) -> dict:
+    import datetime
+    tomorrow = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=1)
+    return {
+        "message": message,
+        "limit": {
+            "limitType": limit_type,
+            "currentUsage": used,
+            "maxLimit": maximum,
+            "resetsAt": tomorrow.isoformat(),
+            "upgradeRequired": True,
+        },
+    }
+
+
+def enforce_plan_limits(request: Request, session_id: str = "") -> None:
+    """Defensive second layer of plan enforcement for direct backend calls.
+
+    The Next.js BFF is authoritative; this guards the signed-header path.
+    Only active in cloud mode where per-user counts live in Supabase.
+    """
+    settings = get_settings()
+    if not settings.cloud_mode:
+        return
+    user_id = getattr(request.state, "user_id", "")
+    tier = getattr(request.state, "tier", "")
+    if not user_id or not tier:
+        return
+    plan = plan_for_tier(tier)
+    max_messages = plan["messages_per_session_per_day"]
+    if session_id and max_messages is not None:
+        used = count_user_messages_today(session_id)
+        if used >= max_messages:
+            raise HTTPException(
+                status_code=429,
+                detail=_limit_detail(
+                    "messages_per_session_per_day", used, max_messages,
+                    f"Daily message limit reached ({used}/{max_messages}). Resets at midnight UTC.",
+                ),
+            )
+
+
+def resolve_model_override(request: Request) -> str | None:
+    """Margin guardrail: downgrade Pro users past the monthly cost threshold."""
+    settings = get_settings()
+    if not settings.cloud_mode:
+        return None
+    user_id = getattr(request.state, "user_id", "")
+    tier = getattr(request.state, "tier", "")
+    if user_id and should_force_fast_model(user_id, tier):
+        return settings.gemini_fast_model
+    return None
+
+
 @app.get("/")
 def home():
     return FileResponse("app/static/index.html")
@@ -110,14 +170,14 @@ def home():
 @app.get("/api/health")
 def health():
     settings = get_settings()
-    configured = bool(settings.openai_api_key or settings.gemini_api_key or settings.anthropic_api_key)
+    configured = bool(settings.gemini_api_key or settings.openai_api_key or settings.anthropic_api_key)
     return {
         "status": "healthy",
         "answer_model_configured": configured,
-        "primary_provider": "OpenAI" if settings.openai_api_key else "Google Gemini" if settings.gemini_api_key else "Anthropic",
-        "primary_model": settings.openai_model if settings.openai_api_key else settings.gemini_model if settings.gemini_api_key else settings.anthropic_model,
-        "fallback_provider": "Google Gemini" if settings.openai_api_key and settings.gemini_api_key else "Anthropic" if settings.gemini_api_key and settings.anthropic_api_key else None,
-        "fallback_model": settings.gemini_model if settings.openai_api_key and settings.gemini_api_key else settings.anthropic_model if settings.gemini_api_key and settings.anthropic_api_key else None,
+        "primary_provider": "Google Gemini" if settings.gemini_api_key else "OpenAI" if settings.openai_api_key else "Anthropic",
+        "primary_model": settings.gemini_model if settings.gemini_api_key else settings.openai_model if settings.openai_api_key else settings.anthropic_model,
+        "fallback_provider": None,
+        "fallback_model": None,
         "retrieval_engine": "Hybrid (Dense Vector + BM25Okapi + Cross-Encoder Rerank)",
         "evaluations_enabled": settings.evals_enabled,
     }
@@ -207,9 +267,20 @@ def new_session(payload: IngestRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not get_video(video_id):
         raise HTTPException(status_code=404, detail="Load the video before starting a chat.")
-    session_id = getattr(request.state, "thread_id", "") or uuid.uuid4().hex
-    create_session(session_id, video_id)
-    return {"session_id": session_id, "video_id": video_id}
+    thread_id = getattr(request.state, "thread_id", "") or uuid.uuid4().hex
+    # Immutable video binding: a signed thread can never be re-pointed.
+    if thread_id and get_settings().cloud_mode:
+        bound_video = get_thread_video_id(thread_id)
+        if bound_video and bound_video != video_id:
+            raise HTTPException(
+                status_code=403,
+                detail=_limit_detail(
+                    "sessions_per_day", 0, 0,
+                    "This conversation is locked to its original video.",
+                ),
+            )
+    create_session(thread_id, video_id)
+    return {"session_id": thread_id, "video_id": video_id}
 
 
 @app.get("/api/insights/{session_id}")
@@ -220,11 +291,11 @@ def session_insights(session_id: str):
     return {
         "summary": session_evaluation_summary(session_id),
         "store": video_store_stats(session["video_id"]),
-        "primary_provider": "Anthropic",
-        "primary_configured": bool(get_settings().anthropic_api_key),
-        "primary_model": get_settings().anthropic_model,
-        "fallback_provider": "Google Gemini" if get_settings().gemini_api_key else None,
-        "fallback_model": get_settings().gemini_model if get_settings().gemini_api_key else None,
+        "primary_provider": "Google Gemini",
+        "primary_configured": bool(get_settings().gemini_api_key),
+        "primary_model": get_settings().gemini_model,
+        "fallback_provider": None,
+        "fallback_model": None,
     }
 
 
@@ -234,7 +305,8 @@ def chat(payload: ChatRequest, request: Request):
     session = get_session(payload.session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found. Load video first.")
-    
+    enforce_plan_limits(request, payload.session_id)
+
     video = get_video(session["video_id"])
     thread_id = getattr(request.state, "thread_id", "")
     if thread_id and payload.session_id != thread_id:
@@ -245,9 +317,11 @@ def chat(payload: ChatRequest, request: Request):
 
     history = recent_messages(payload.session_id)
     question = payload.question.strip()
+    user_id = getattr(request.state, "user_id", "") or None
+    model_override = resolve_model_override(request)
 
     try:
-        result = global_answering_service.generate_answer_sync(question, video, chunks, history, thread_id=thread_id or None)
+        result = global_answering_service.generate_answer_sync(question, video, chunks, history, thread_id=thread_id or None, user_id=user_id, model_override=model_override)
     except ModelNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
@@ -273,6 +347,7 @@ async def chat_stream(payload: ChatRequest, request: Request):
     session = get_session(payload.session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found.")
+    enforce_plan_limits(request, payload.session_id)
 
     video = get_video(session["video_id"])
     thread_id = getattr(request.state, "thread_id", "")
@@ -284,9 +359,11 @@ async def chat_stream(payload: ChatRequest, request: Request):
 
     history = recent_messages(payload.session_id)
     question = payload.question.strip()
+    user_id = getattr(request.state, "user_id", "") or None
+    model_override = resolve_model_override(request)
 
     return StreamingResponse(
-        global_answering_service.stream_answer(question, video, chunks, history, thread_id=thread_id or None),
+        global_answering_service.stream_answer(question, video, chunks, history, thread_id=thread_id or None, user_id=user_id, model_override=model_override),
         media_type="text/event-stream",
     )
 

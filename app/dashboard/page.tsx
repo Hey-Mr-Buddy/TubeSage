@@ -1,6 +1,6 @@
 import { auth } from '@clerk/nextjs/server';
 import { redirect } from 'next/navigation';
-import { DashboardShell, type ThreadSummary } from '@/components/dashboard-shell';
+import { WorkspaceShell, type ThreadSummary } from '@/components/workspace-shell';
 import { provisionCurrentUser } from '@/lib/account';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 
@@ -17,5 +17,5 @@ export default async function DashboardPage() {
     .order('created_at', { ascending: false })
     .limit(5);
   if (error) throw new Error(`Could not load recent conversations: ${error.message}`);
-  return <DashboardShell initialThreads={(data ?? []) as ThreadSummary[]} subscription={subscription} />;
+  return <WorkspaceShell initialThreads={(data ?? []) as ThreadSummary[]} subscription={subscription} initialThreadId={null} />;
 }

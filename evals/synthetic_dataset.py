@@ -97,7 +97,7 @@ class SyntheticDatasetGenerator:
             chunk_id_2=c2,
         )
 
-        # Call Gemini or Anthropic
+        # Call Gemini (primary) or OpenAI (fallback)
         triplets: List[EvaluationTriplet] = []
         try:
             if self.settings.gemini_api_key:

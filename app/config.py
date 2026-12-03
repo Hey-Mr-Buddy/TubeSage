@@ -14,12 +14,16 @@ class Settings(BaseSettings):
     app_name: str = "TubeSage"
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5-5"
+    anthropic_fast_model: str = "claude-haiku-4-5"
     anthropic_embedding_model: str = "claude-sonnet-5-5"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
+    openai_fast_model: str = "gpt-4o-mini"
     openai_embedding_model: str = "text-embedding-3-small"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_fast_model: str = "gemini-3.5-flash-lite"
+    gemini_embedding_model: str = "gemini-embedding-001"
     supabase_url: str = Field(default="", validation_alias=AliasChoices("SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_URL"))
     supabase_service_role_key: str = ""
     clerk_secret_key: str = ""
@@ -35,7 +39,7 @@ class Settings(BaseSettings):
 
     @property
     def primary_eval_model(self) -> str:
-        return self.anthropic_eval_model or self.anthropic_model
+        return self.gemini_model
 
     @property
     def fallback_eval_model(self) -> str:
