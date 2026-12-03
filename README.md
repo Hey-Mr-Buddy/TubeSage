@@ -10,7 +10,6 @@
 7. [RAG Pipeline](#rag-pipeline)
 8. [Key Challenges & Solutions](#key-challenges--solutions)
 9. [Performance Optimizations](#performance-optimizations)
-10. [Interview Preparation Guide](#interview-preparation-guide)
 
 ---
 
@@ -22,7 +21,7 @@
 
 1. Create a Clerk application, copy its publishable and secret keys, and set the application sign-in URL to `/sign-in` and sign-up URL to `/sign-up`. Add `http://localhost:3000` as a development application URL. Use the same Clerk instance in Next.js and FastAPI.
 2. Create a Supabase project, copy its project URL and service-role key, and run `supabase/migrations/202611010001_saas_rag.sql` in Supabase SQL Editor. Never expose the service-role key to browser code.
-3. Copy `.env.example` to `.env.local` in the repository root. Fill `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `ANTHROPIC_API_KEY`. Leave `FASTAPI_ORIGIN=http://127.0.0.1:8000` for local development.
+3. Copy `.env.example` to `.env.local` in the repository root. Fill `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `GEMINI_API_KEY` (get a free key at Google AI Studio). Leave `FASTAPI_ORIGIN=http://127.0.0.1:8000` for local development.
 4. Install and run the Python service in the existing environment. FastAPI reads both `.env` and `.env.local`:
 
    ```powershell
@@ -101,8 +100,8 @@
 ┌──────────────────────┐      ┌──────────────────────┐
 │   Data Layer         │      │   AI/ML Layer         │
 │  ┌────────────────┐  │      │  ┌────────────────┐  │
-│  │   Supabase     │  │      │  │  Anthropic     │  │
-│  │   (PostgreSQL) │  │      │  │  Claude API    │  │
+│  │   Supabase     │  │      │  │  Google Gemini  │  │
+│  │   (PostgreSQL) │  │      │  │  Gemini API     │  │
 │  │   • pgvector   │  │      │  │  • Embeddings  │  │
 │  │   • RLS        │  │      │  │  • Generation  │  │
 │  └────────────────┘  │      │  └────────────────┘  │
@@ -151,7 +150,7 @@
 | FastAPI | 0.115+ | High-performance async web framework |
 | Uvicorn | 0.34+ | ASGI server |
 | Pydantic | 2.7+ | Data validation |
-| Anthropic | 0.70+ | LLM generation & embeddings (claude-sonnet-5-5 / claude-haiku-4-5) |
+| google-genai | 1.0+ | LLM generation & embeddings (gemini-3.5-flash-lite / gemini-embedding-001) |
 | YouTube Transcript API | 1.2+ | Transcript fetching |
 | yt-dlp + faster-whisper | optional | Tier-3 Whisper STT fallback for caption-less videos |
 | httpx | 0.28+ | Async HTTP client (incl. Supabase PostgREST adapter) |
@@ -168,7 +167,7 @@
 ### Infrastructure
 - **Development**: Local Next.js dev server + Uvicorn
 - **Production**: Deployable to Vercel (Next.js) + any Python hosting (FastAPI)
-- **Environment Variables**: `.env.local` for secrets (Clerk, Supabase, Anthropic)
+- **Environment Variables**: `.env.local` for secrets (Clerk, Supabase, Gemini)
 
 ---
 
@@ -397,7 +396,7 @@ HMAC Verification Middleware (main.py)
     ↓
 Business Logic (answering.py, retrieval.py, etc.)
     ↓
-Supabase/SQLite + Anthropic API
+Supabase/SQLite + Gemini API
     ↓
 Response (with HMAC signature verification)
 ```
@@ -502,7 +501,7 @@ Response (with HMAC signature verification)
 - **Purpose**: Non-streaming chat request
 - **Request**: `{ session_id: string, question: string }`
 - **Guards**: IP rate limit (sliding window), per-conversation daily message cap (defensive layer), session_id must equal signed thread_id
-- **Model routing**: `resolve_model_override()` downgrades Pro users past the monthly cost threshold to `anthropic_fast_model` (claude-haiku-4-5)
+- **Model routing**: `resolve_model_override()` downgrades Pro users past the monthly cost threshold to `gemini_fast_model` (gemini-3.5-flash-lite)
 - **Response**: 
   ```json
   {
@@ -671,7 +670,7 @@ YouTube URL
    - Token constraints (100-600 tokens)
     ↓
 4. Embedding Generation
-   - Anthropic Claude API (1536-dim)
+   - Google Gemini Embedding API (1536-dim)
    - Batch processing for efficiency
     ↓
 5. Vector Indexing
@@ -697,7 +696,7 @@ YouTube URL
     - Chapter context
     ↓
 11. LLM Generation
-    - Anthropic Claude
+    - Google Gemini
     - System prompt with citations
     - Streaming response
     ↓
@@ -758,9 +757,9 @@ For each transcript snippet:
 
 #### 3. Dense Retrieval (`retrieval.py`)
 
-**Embedding Model**: Anthropic Claude via `messages.create(embedding_type="float")` — 1536 dimensions (`anthropic_embedding_model`, default `claude-sonnet-5-5`)
+**Embedding Model**: Google Gemini via `models.embed_content()` with `output_dimensionality=1536` — 1536 dimensions (`gemini_embedding_model`, default `gemini-embedding-001`)
 
-**Resilience**: If the Anthropic embedding call fails, a deterministic BLAKE2b hash-projection fallback (128-dim locally, 1536-dim in cloud mode) keeps the store usable; dimension mismatches are skipped during scoring rather than compared.
+**Resilience**: If the Gemini embedding call fails, a deterministic BLAKE2b hash-projection fallback (128-dim locally, 1536-dim in cloud mode) keeps the store usable; dimension mismatches are skipped during scoring rather than compared.
 
 **Search**:
 ```python
@@ -837,7 +836,7 @@ CRITICAL INSTRUCTIONS:
 ```
 
 **Model Routing & Cost Guardrail**:
-- Default model: `anthropic_model` (claude-sonnet-5-5); fast model: `anthropic_fast_model` (claude-haiku-4-5)
+- Default model: `gemini_model` (gemini-3.5-flash-lite); fast model: `gemini_fast_model` (gemini-3.5-flash-lite)
 - `resolve_model_override()` in `main.py`: Pro users whose `monthly_cost_usd` exceeds the interval cap ($8.50 monthly / $7.00 yearly) are downgraded to the fast model for the rest of the period — protects margin on discounted yearly passes
 - `_record_cost()`: estimates USD per call (`estimate_cost_usd` in `app/plans.py`) and atomically increments `subscriptions.monthly_cost_usd` via the `increment_monthly_cost` RPC — best-effort, never blocks the answer path
 
@@ -849,7 +848,7 @@ CRITICAL INSTRUCTIONS:
 - When retrieval confidence < cutoff, a rule-based refusal is returned without an LLM call (saves tokens, guarantees no hallucination on off-topic questions)
 
 **Streaming**:
-- Uses Anthropic streaming API (`stream=True`)
+- Uses Gemini streaming API (`generate_content_stream`)
 - Server-Sent Events for real-time token delivery
 - TTFT (Time To First Token) tracking on first content delta
 
@@ -943,11 +942,11 @@ model_config = SettingsConfigDict(env_file=(".env.local", ".env"), ...)
 body.app-mode .marketing-header { display: none; }
 ```
 
-### Challenge 5: Anthropic Temperature Parameter Error
+### Challenge 5: LLM Temperature Parameter Error
 
-**Problem**: `temperature` parameter causing unexpected keyword argument in `messages.create()`
+**Problem**: `temperature` parameter causing unexpected keyword argument in the generation call
 
-**Root Cause**: Anthropic SDK version incompatibility
+**Root Cause**: LLM SDK version incompatibility
 
 **Solution**: Removed `temperature` parameter from both streaming and non-streaming calls in `app/answering.py`
 
@@ -1010,7 +1009,7 @@ body.app-mode .marketing-header { display: none; }
 **Solution**:
 - `_record_cost()` estimates USD per generation and atomically accumulates `subscriptions.monthly_cost_usd` via `increment_monthly_cost` RPC (auto-resets after 30 days)
 - `should_force_fast_model()` compares spend against interval-specific caps ($8.50 monthly / $7.00 yearly)
-- `resolve_model_override()` downgrades flagged Pro users to claude-haiku-4-5 for the remainder of the period
+- `resolve_model_override()` downgrades flagged Pro users to gemini-3.5-flash-lite for the remainder of the period
 - Cost telemetry is best-effort — failures are logged at debug level and never block answers
 
 ---
@@ -1299,7 +1298,7 @@ db.execute("PRAGMA foreign_keys=ON")
 
 **A**:
 - Per-call cost telemetry: `_record_cost()` estimates USD and atomically accumulates `subscriptions.monthly_cost_usd` via `increment_monthly_cost` RPC (auto-resets after 30 days)
-- Margin guardrail: Pro users past the interval cap ($8.50 monthly / $7.00 yearly) are downgraded to claude-haiku-4-5 via `resolve_model_override()`
+- Margin guardrail: Pro users past the interval cap ($8.50 monthly / $7.00 yearly) are downgraded to gemini-3.5-flash-lite via `resolve_model_override()`
 - Semantic caching (avoid repeat LLM calls)
 - Deterministic refusal for out-of-scope queries (zero token cost)
 - Batch embeddings (reduce API overhead)
@@ -1399,7 +1398,7 @@ db.execute("PRAGMA foreign_keys=ON")
 
 **For ML/AI Interviews**:
 1. RAG pipeline design
-2. Embedding models (Anthropic Claude)
+2. Embedding models (Google Gemini)
 3. Retrieval algorithms (BM25, cosine similarity)
 4. Rank fusion
 5. Evaluation metrics (faithfulness, relevance)
@@ -1437,7 +1436,7 @@ db.execute("PRAGMA foreign_keys=ON")
 TubeSage SaaS demonstrates a production-ready RAG application with:
 - **Robust Architecture**: Multi-tenant, secure, scalable
 - **Advanced RAG**: Hybrid retrieval, semantic chunking, evaluation
-- **Modern Stack**: Next.js, FastAPI, Supabase, Anthropic
+- **Modern Stack**: Next.js, FastAPI, Supabase, Google Gemini
 - **Real-World Features**: Authentication, Razorpay billing with webhook idempotency, tiered pricing with daily quotas, async tasks
 - **Cost-Aware**: Per-user LLM spend telemetry with automatic model downgrade to protect margins
 - **Production Quality**: Error handling, logging, monitoring
